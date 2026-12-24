@@ -21,9 +21,12 @@ export const config = {
   expoPushUrl: text('EXPO_PUSH_URL', 'https://exp.host/--/api/v2/push/send'),
   apiUrl: url('PUBLIC_API_URL'),
   webOrigins: list('WEB_URL').map((u) => new URL(u).origin),
+  /** Address of the admin dashboard */
+  adminOrigins: list('ADMIN_URL').map((u) => new URL(u).origin),
   allowExpoGo: text('ALLOW_EXPO_GO', 'false') === 'true',
   trustProxy: Number(text('TRUST_PROXY', '0')),
   admins: new Set(list('ADMIN_USER_IDS')),
+  adminEmails: list('ADMIN_EMAILS').map((e) => e.toLowerCase()),
   requireVerifiedHosts: text('REQUIRE_VERIFIED_HOSTS', 'false') === 'true',
   runJobs: text('RUN_JOBS', 'true') === 'true',
   rateLimits: text('RATE_LIMITS', 'on') === 'on',

@@ -90,7 +90,7 @@ account.delete('/me', signedIn, limit(5), async (req, res) => {
     if (has.competing) throw conflict('competing', 'You are competing in a campaign. Wait for its results first.');
     await tx.rows(`delete from contestants where campaign_id in (select id from campaigns where organiser_id = $1 and status = 'draft') or (user_id = $1 and status = 'pending')`, [me]);
     await tx.rows(`delete from campaigns where organiser_id = $1 and status = 'draft'`, [me]);
-    for (const t of ['payout_accounts', 'push_tokens', 'notifications', 'saved_campaigns', 'mission_claims', 'shares']) await tx.rows(`delete from ${t} where user_id = $1`, [me]);
+    for (const t of ['payout_accounts', 'push_tokens', 'notifications', 'saved_campaigns', 'mission_claims', 'shares', 'admins']) await tx.rows(`delete from ${t} where user_id = $1`, [me]);
     // Payment records must be kept, so the row stays without anything personal in it.
     await tx.rows(`update payments set email = '', voter_name = null, voter_phone = null, user_id = null where user_id = $1`, [me]);
     await tx.rows(`update profiles set name = 'Deleted user', email = '', phone = '', avatar_url = null, bio = '', goals = '{}', topics = '{}', points = 0, streak = 0, deleted_at = now() where id = $1`, [me]);

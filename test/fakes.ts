@@ -31,6 +31,7 @@ export async function startFakes() {
       }
       if (p.startsWith('/transaction/verify/')) { const ref = p.split('/').pop()!, c = paystack.charges.get(ref); return c ? ok({ ...c, reference: ref }) : no(404, 'Transaction reference not found.'); }
       if (p === '/transaction') return ok([...paystack.charges].filter(([, c]) => c.status === 'success').map(([reference, c]) => ({ ...c, reference })));
+      if (p === '/balance') return ok([{ currency: 'GHS', balance: 123456 }]);
       if (p === '/refund') { paystack.refunds.push(body().transaction); return ok({}); }
       if (p === '/bank') return ok([{ name: 'GCB Bank', code: '040100' }, { name: 'Absa Bank Ghana', code: '030100' }]);
       if (p === '/bank/resolve') return url.searchParams.get('account_number') === '0240000001' ? ok({ account_name: 'REAL NAME' }) : no(422, 'Could not resolve account name');

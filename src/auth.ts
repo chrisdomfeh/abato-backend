@@ -4,7 +4,7 @@ import { config } from './config.js';
 import { db } from './db.js';
 import { ApiError, forbidden } from './errors.js';
 
-declare global { namespace Express { interface Request { userId?: string } } }
+declare global { namespace Express { interface Request { userId?: string; role?: Role } } }
 
 const issuer = `${config.supabaseUrl}/auth/v1`;
 const keys = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks.json`));
@@ -31,17 +31,33 @@ export async function readUser(req: Request, _res: Response, next: NextFunction)
   }
   next();
 }
+export type Role = 'owner' | 'manager' | 'support';
 export async function signedIn(req: Request, _res: Response, next: NextFunction) {
   const out = new ApiError(401, 'unauthorized', 'Please sign in to continue.');
   if (!req.userId) throw out;
-  const find = () => db.one('select deleted_at from profiles where id = $1', [req.userId]);
+  const find = () => db.one('select deleted_at, suspended_at from profiles where id = $1', [req.userId]);
   let p = await find();
   // Someone who joined before the database trigger was installed.
   if (!p) { await db.rows('select ensure_profile($1)', [req.userId]); p = await find(); }
   // A login token stays valid for up to an hour after the account is deleted.
   if (!p || p.deleted_at) throw out;
+  if (p.suspended_at) throw new ApiError(403, 'suspended', 'Your account is paused. Please contact support.');
   next();
 }
-export function adminOnly(req: Request, _res: Response, next: NextFunction) {
-  next(req.userId && config.admins.has(req.userId) ? undefined : forbidden());
+
+async function roleOf(id: string): Promise<Role | null> {
+  if (config.admins.has(id)) return 'owner';
+  // The email must be confirmed and come from Google, so nobody can claim it by typing it into a form.
+  if (config.adminEmails.length && await db.one(`select 1 as ok from auth.users where id = $1 and lower(email) = any($2) and email_confirmed_at is not null and raw_app_meta_data->'providers' @> '["google"]'`, [id, config.adminEmails])) return 'owner';
+  return (await db.one('select role from admins where user_id = $1', [id]))?.role ?? null;
 }
+export async function adminOnly(req: Request, _res: Response, next: NextFunction) {
+  const role = await roleOf(req.userId!);
+  if (!role) throw forbidden('This account is not on the admin team.');
+  req.role = role;
+  next();
+}
+const RANK: Record<Role, number> = { support: 1, manager: 2, owner: 3 };
+/** support: look, reports, notes and holds. manager: also money, people and campaigns. owner: also settings and team. */
+export const needs = (role: Role) => (req: Request, _res: Response, next: NextFunction) =>
+  next(RANK[req.role!] >= RANK[role] ? undefined : forbidden(`Only ${role === 'owner' ? 'an owner' : 'a manager or owner'} can do that.`));

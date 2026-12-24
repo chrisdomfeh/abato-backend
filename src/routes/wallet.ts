@@ -43,6 +43,7 @@ wallet.post('/wallet/withdrawals', signedIn, limit(5), async (req, res) => {
     await tx.rows('select 1 from profiles where id = $1 for no key update', [me]);
     const s = (await tx.one(`select (select changed_at > now() - interval '24 hours' from payout_accounts where user_id = $1) as changed, (select verified from profiles where id = $1) as verified,
       exists (select 1 from ledger where user_id = $1 and kind = 'organiser') as host`, [me]))!;
+    if ((await tx.one('select withdrawals_paused from app_config'))!.withdrawals_paused) throw conflict('withdrawals_paused', 'Withdrawals are paused for a short while. Your money is safe. Please try again later.');
     if (s.changed) throw conflict('account_changed', 'You changed your payout account. To keep your money safe, withdrawals open 24 hours after a change.');
     if (config.requireVerifiedHosts && s.host && !s.verified) throw conflict('not_verified', 'We need to confirm who you are before your first withdrawal. Please contact support.');
     try {

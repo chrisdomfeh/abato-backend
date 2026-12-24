@@ -29,6 +29,7 @@ votes.post('/votes/checkout', limit(40), async (req, res) => {
   const k = await db.one(`select k.id, k.campaign_id, c.status, c.starts_at, c.ends_at, c.vote_model, c.vote_price from contestants k join campaigns c on c.id = k.campaign_id where k.code = $1 and k.status = 'approved' and c.status <> 'draft'`, [b.code]);
   if (!k) throw notFound('code');
   openForVotes(k as CampaignRow);
+  if ((await db.one('select payments_paused from app_config'))!.payments_paused) throw new ApiError(503, 'payments_paused', 'Voting payments are paused for a short while. Please try again later.');
   if (k.vote_model !== 'paid') throw bad('This is a free vote. Sign in to take part.');
   if (b.votes > cfg.maxVotesPerPayment) throw bad(`You can buy up to ${cfg.maxVotesPerPayment} votes at a time.`);
   const reference = newReference(), amount = b.votes * k.vote_price;

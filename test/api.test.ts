@@ -25,11 +25,11 @@ beforeAll(async () => {
   fakes = await startFakes();
   admin = new pg.Client(ADMIN_URL); await admin.connect(); await admin.query(`create database ${dbName}`);
   const u = new URL(ADMIN_URL); u.pathname = '/' + dbName;
-  Object.assign(process.env, { DATABASE_URL: u.toString(), SUPABASE_URL: fakes.url, SUPABASE_SECRET_KEY: 'x', PAYSTACK_SECRET_KEY: KEY, PAYSTACK_URL: fakes.url, EXPO_PUSH_URL: fakes.url + '/push', PUBLIC_API_URL: 'https://api.test', WEB_URL: 'https://abato.test', RATE_LIMITS: 'off' });
+  Object.assign(process.env, { DATABASE_URL: u.toString(), SUPABASE_URL: fakes.url, SUPABASE_SECRET_KEY: 'x', PAYSTACK_SECRET_KEY: KEY, PAYSTACK_URL: fakes.url, EXPO_PUSH_URL: fakes.url + '/push', PUBLIC_API_URL: 'https://api.test', WEB_URL: 'https://abato.test', ADMIN_URL: 'https://admin.abato.test', ADMIN_EMAILS: 'Boss@Example.com', RATE_LIMITS: 'off' });
   pool = (await import('../src/db.js')).pool;
   sql = async (q, p) => (await pool.query(q, p)).rows;
   // The parts of Supabase that the migration expects.
-  await pool.query(`create schema auth; create table auth.users (id uuid primary key, email text, raw_user_meta_data jsonb);
+  await pool.query(`create schema auth; create table auth.users (id uuid primary key, email text, raw_user_meta_data jsonb, raw_app_meta_data jsonb default '{"providers":["google"]}', email_confirmed_at timestamptz default now());
     do $$ begin if not exists (select 1 from pg_roles where rolname='anon') then create role anon; create role authenticated; end if; end $$; grant usage on schema public to anon, authenticated;
     alter default privileges in schema public grant all on tables to anon, authenticated; alter default privileges in schema public grant execute on functions to anon, authenticated;`);
   const { migrate } = await import('../src/migrate.js'); await migrate(); await migrate();
@@ -255,6 +255,72 @@ describe('prizes and wallet', () => {
     // Our Paystack balance is empty: keep waiting.
     const last = await ama.api.withdraw(1000); await later(); fake.transferError = { status: 400, message: 'Your balance is not enough to fulfil this request' }; await jobs.sendWithdrawals(); expect(await state(last.id)).toBe('pending'); fake.transferError = null; await jobs.sendWithdrawals(); expect(fake.transfers.length).toBe(3); await hook('transfer.success', { reference: fake.transfers[2].reference });
     await ama.api.savePayout({ method: 'bank', provider: 'GCB Bank', number: '12345678901', name: 'Ama One' }); await fails(ama.api.withdraw(1000), 'account_changed', 409); expect((await ama.api.listBanks())).toContain('GCB Bank');
+  });
+});
+
+describe('admin', () => {
+  type Call = (method: string, path: string, body?: object) => Promise<{ status: number; body: any }>;
+  const as = (p: Person): Call => async (method, path, body) => {
+    const r = await fetch(`${base}/admin${path}`, { method, headers: { Authorization: `Bearer ${p.token}`, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) }), t = await r.text();
+    return { status: r.status, body: r.headers.get('content-type')?.includes('json') ? JSON.parse(t) : t };
+  };
+  let boss: Call, manager: Call, support: Call, bossP: Person, managerP: Person, supportP: Person;
+  const why = { reason: 'Checked by a test' };
+  beforeAll(async () => {
+    const id = randomUUID(); await sql(`insert into auth.users (id, email, raw_user_meta_data) values ($1,'boss@example.com','{"full_name":"The Boss"}')`, [id]);
+    const token = await fakes.token(id); bossP = { id, token, api: createRemoteApi(base, async () => token) }; boss = as(bossP);
+    managerP = await person('Mia Manager'); supportP = await person('Sam Support'); manager = as(managerP); support = as(supportP);
+    for (const [p, role] of [[managerP, 'manager'], [supportP, 'support']] as const) expect((await boss('POST', '/team', { email: (await p.api.getMe()).email, role })).status).toBe(204);
+  });
+  it('lets in the team only, each with their own rights', async () => {
+    expect((await as(ama)('GET', '/me')).status).toBe(403); expect((await fetch(`${base}/admin/me`)).status).toBe(401);
+    expect((await boss('GET', '/me')).body).toMatchObject({ name: 'The Boss', role: 'owner' }); expect((await support('GET', '/me')).body.role).toBe('support');
+    // The right email from a login that is not Google, or not confirmed, is not enough.
+    await sql(`update auth.users set raw_app_meta_data = '{"providers":["email"]}' where id = $1`, [bossP.id]); expect((await boss('GET', '/me')).status).toBe(403);
+    await sql(`update auth.users set raw_app_meta_data = '{"providers":["google"]}', email_confirmed_at = null where id = $1`, [bossP.id]); expect((await boss('GET', '/me')).status).toBe(403); await sql('update auth.users set email_confirmed_at = now() where id = $1', [bossP.id]);
+    expect((await support('POST', `/users/${ama.id}/suspend`, why)).status).toBe(403); expect((await manager('PATCH', '/config', { votePrice: 1000 })).status).toBe(403); expect((await manager('POST', '/team', { email: 'x@y.co', role: 'owner' })).status).toBe(403); expect((await support('GET', '/export/users')).status).toBe(403);
+    expect((await boss('DELETE', `/team/${bossP.id}`)).status).toBe(400); expect((await boss('GET', '/team')).body.map((t: any) => t.role).filter((r: string) => r !== 'owner')).toEqual(['manager', 'support']);
+    const r = await fetch(`${base}/admin/me`, { method: 'OPTIONS', headers: { Origin: 'https://admin.abato.test', 'Access-Control-Request-Method': 'GET' } }); expect(r.headers.get('access-control-allow-origin')).toBe('https://admin.abato.test');
+  });
+  it('opens every page', async () => {
+    for (const p of ['/overview', '/overview?days=90', '/search?q=best', '/system', '/campaigns', '/campaigns?status=hold&sort=income', '/campaigns?q=person&sort=votes', '/users', '/users?show=hosts', '/users?show=balance', '/payments', '/payments?status=refunds&q=voter', '/payments?status=refund_failed', '/withdrawals', '/withdrawals?status=paid&q=ama', '/unclaimed-prizes', '/unclaimed-prizes?show=given', '/reports', '/reports?status=closed', '/announcements', '/config', '/team', '/activity', '/activity?type=user', `/users/${ama.id}`]) { const r = await support('GET', p); expect([p, r.status]).toEqual([p, 200]); }
+    const o = (await boss('GET', '/overview')).body; expect(o.daily.length).toBe(30); expect(o.owed.paystack).toBe(123456); expect(o.daily.reduce((n: number, d: any) => n + d.gross, 0)).toBe(o.money.gross); expect(o.daily.reduce((n: number, d: any) => n + d.votes, 0)).toBe(o.votes.now);
+    expect((await support('GET', `/users/${ama.id}`)).body.payout?.number ?? '••••••').toContain('•');
+  });
+  it('manages a campaign and writes down who did it', async () => {
+    const c = await host.api.createCampaign(solo({ title: 'Admin Test Vote' }), true); await vote(c.contestants[0].code, 4, ama.api); const ref = await vote(c.contestants[0].code, 6); await vote(c.contestants[1].code, 3);
+    expect((await support('POST', `/campaigns/${c.id}/hold`, {})).status).toBe(400); expect((await support('POST', `/campaigns/${c.id}/hold`, why)).status).toBe(204); expect((await support('POST', `/campaigns/${c.id}/cancel`, why)).status).toBe(403);
+    expect((await manager('POST', `/campaigns/${c.id}/pause`, why)).status).toBe(204); expect((await guest.getCampaign(c.id)).status).toBe('paused'); await manager('POST', `/campaigns/${c.id}/resume`, {}); expect((await manager('POST', `/campaigns/${c.id}/feature`, { days: 2 })).status).toBe(204); expect((await guest.getCampaign(c.id)).featured).toBe(true);
+    // One refund: the votes go and the money goes back once.
+    await jobs.sendRefunds(); fake.refunds.length = 0; const twice = await Promise.all([manager('POST', `/payments/${ref}/refund`, why), manager('POST', `/payments/${ref}/refund`, why)]); expect(twice.map((x) => x.status).sort()).toEqual([204, 409]);
+    expect((await guest.getCampaign(c.id)).totalVotes).toBe(7); await jobs.sendRefunds(); expect(fake.refunds.length).toBe(1); await hook('refund.failed', { transaction_reference: ref }); expect((await boss('GET', '/system')).body.alerts.some((a: any) => a.event === 'refund_failed' && a.ref === ref)).toBe(true);
+    expect((await manager('POST', `/payments/${ref}/refund`, why)).status).toBe(204); expect((await guest.getCampaign(c.id)).totalVotes).toBe(7); await jobs.sendRefunds(); expect(fake.refunds.length).toBe(2);
+    expect((await manager('PATCH', `/campaigns/${c.id}`, { title: 'Cleaner Title', ...why })).status).toBe(204); expect((await support('PATCH', `/campaigns/${c.id}`, { title: 'Nope Title', ...why })).status).toBe(403); expect((await support('PATCH', `/campaigns/${c.id}`, { note: 'Watch this' })).status).toBe(204);
+    expect((await manager('POST', `/contestants/${c.contestants[1].id}/remove`, why)).status).toBe(204); expect((await guest.getCampaign(c.id)).totalVotes).toBe(4);
+    await close(c.id); expect((await manager('POST', `/campaigns/${c.id}/settle`, {})).status).toBe(409); await manager('POST', `/campaigns/${c.id}/release`, {}); expect((await manager('POST', `/campaigns/${c.id}/settle`, {})).status).toBe(204);
+    const paidRef = (await sql(`select reference r from payments where campaign_id = $1 and status = 'success' and refund_state is null`, [c.id]))[0].r; expect((await manager('POST', `/payments/${paidRef}/refund`, why)).body.error.code).toBe('settled');
+    const d = (await support('GET', `/campaigns/${c.id}`)).body; expect(d).toMatchObject({ title: 'Cleaner Title', note: 'Watch this', status: 'settled', gross: 2000, hostShare: 700 }); expect(d.history.map((h: any) => h.action)).toEqual(['campaign.settle', 'campaign.release', 'contestant.remove', 'campaign.note', 'campaign.edit', 'campaign.feature', 'campaign.resume', 'campaign.pause', 'campaign.hold']); expect(d.history.at(-1)).toMatchObject({ admin: 'Sam Support', reason: why.reason });
+  });
+  it('pauses an account and protects the team', async () => {
+    const p = await person('Trouble Maker'); expect((await manager('POST', `/users/${p.id}/suspend`, why)).status).toBe(204); await fails(p.api.getMe(), 'suspended', 403); await fails(p.api.createCampaign(solo(), true), 'suspended', 403);
+    await manager('POST', `/users/${p.id}/unsuspend`, {}); expect((await p.api.getMe()).name).toBe('Trouble Maker'); await manager('POST', `/users/${p.id}/verify`, {}); expect((await p.api.getMe()).verified).toBe(true);
+    expect((await manager('POST', `/users/${managerP.id}/suspend`, why)).status).toBe(400); expect((await manager('POST', `/users/${bossP.id}/suspend`, why)).status).toBe(400);
+    expect((await manager('POST', `/users/${p.id}/points`, { amount: -5, ...why })).status).toBe(400); await manager('POST', `/users/${p.id}/points`, { amount: 40, ...why }); expect((await p.api.getMe()).points).toBe(40); await support('POST', `/users/${p.id}/message`, { title: 'Hello', body: 'A message for you' }); expect((await p.api.notifications())[0].title).toBe('Hello');
+  });
+  it('stops payments and withdrawals with one switch', async () => {
+    const c = await host.api.createCampaign(solo(), true); await boss('PATCH', '/config', { paymentsPaused: true, withdrawalsPaused: true }); await fails(buy(guest, c.contestants[0].code, 1), 'payments_paused', 503); await fails(host.api.withdraw(1000), 'withdrawals_paused', 409);
+    expect((await boss('PATCH', '/config', { paymentsPaused: false, withdrawalsPaused: false, votePrice: 700 })).body.votePrice).toBe(700); expect((await buy(guest, c.contestants[0].code, 1)).amount).toBe(500); expect((await host.api.createCampaign(solo(), true)).votePrice).toBe(700); await boss('PATCH', '/config', { votePrice: 500 });
+    expect((await boss('GET', '/activity?type=settings')).body.rows[1].detail.votePrice).toEqual({ from: 500, to: 700 });
+  });
+  it('stops a withdrawal before it is sent', async () => {
+    await host.api.savePayout({ method: 'momo', provider: 'MTN MoMo', number: '0240000001', name: 'Host One' }); const have = (await host.api.getWallet()).available, w = await host.api.withdraw(1000); expect((await manager('POST', `/withdrawals/${w.id}/cancel`, why)).status).toBe(204); expect((await host.api.getWallet()).available).toBe(have); expect((await manager('POST', `/withdrawals/${w.id}/cancel`, why)).status).toBe(409);
+    const s = await host.api.withdraw(1000); await sql(`update ledger set transfer_sent_at = now() - interval '5 minutes' where id = $1`, [s.id]); fake.transferStatus.set((await sql('select transfer_reference r from ledger where id = $1', [s.id]))[0].r, 'success'); expect((await support('POST', `/withdrawals/${s.id}/check`)).body.status).toBe('paid');
+  });
+  it('closes reports, sends announcements and makes safe files', async () => {
+    const c = await host.api.createCampaign(solo({ title: '=HYPERLINK("x")' }), true); await guest.report({ targetType: 'contestant', targetId: c.contestants[0].id, reason: 'Votes look unfair', detail: 'x' }); const r = (await support('GET', '/reports')).body.rows.find((x: any) => x.campaignId === c.id); expect(r).toMatchObject({ contestant: 'Person A', same: 1 });
+    expect((await support('POST', `/reports/${r.id}/close`, { resolution: 'Looked fine' })).status).toBe(204); expect((await support('POST', `/reports/${r.id}/close`, { resolution: 'Again' })).status).toBe(409); expect((await support('GET', '/reports?status=closed')).body.rows[0].resolution).toBe('Looked fine');
+    expect((await manager('POST', '/announcements', { title: 'Hello', body: 'Big news today', audience: 'everyone', href: 'https://evil.test' })).status).toBe(400); const a = (await manager('POST', '/announcements', { title: 'Hello all', body: 'Big news today', audience: 'hosts', href: '/explore' })).body; expect(a.people).toBeGreaterThan(0); expect((await host.api.notifications())[0]).toMatchObject({ title: 'Hello all', href: '/explore' }); expect((await support('GET', '/announcements')).body.rows[0].people).toBe(a.people);
+    const csv = (await manager('GET', '/export/campaigns')).body as string; expect(csv).toContain(`"'=HYPERLINK(""x"")"`); expect(((await manager('GET', '/export/payments')).body as string).split('\r\n').length).toBeGreaterThan(50);
   });
 });
 

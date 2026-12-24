@@ -31,24 +31,27 @@ export async function moveCampaigns() {
 
 export async function sendWithdrawals() {
   const due = await db.rows(`update ledger set transfer_sent_at = now() where id in (
-      select id from ledger where kind = 'withdrawal' and status = 'pending' and transfer_sent_at is null and created_at < now() - interval '2 minutes' order by created_at limit 20 for no key update skip locked)
+      select l.id from ledger l join profiles p on p.id = l.user_id where l.kind = 'withdrawal' and l.status = 'pending' and l.transfer_sent_at is null and l.created_at < now() - interval '2 minutes'
+        and p.suspended_at is null and not (select withdrawals_paused from app_config) order by l.created_at limit 20 for no key update of l skip locked)
     returning id, user_id, amount, transfer_reference`);
   for (const l of due) await sendTransfer(l);
   // Sent, but no answer yet. Ask before doing anything else, because sending twice could pay twice.
   const waiting = await db.rows(`update ledger set transfer_sent_at = now() where id in (
       select id from ledger where kind = 'withdrawal' and status = 'pending' and transfer_sent_at < now() - interval '10 minutes' order by transfer_sent_at limit 20 for no key update skip locked)
     returning id, user_id, amount, transfer_reference`);
-  for (const l of waiting) {
-    try {
-      const { status } = await paystack.verifyTransfer(l.transfer_reference);
-      if (status === 'success') await finishTransfer(l.transfer_reference, true);
-      else if (['failed', 'reversed', 'abandoned', 'rejected', 'blocked'].includes(status)) await finishTransfer(l.transfer_reference, false);
-      else if (status === 'otp') log.alert('transfer_needs_otp', { reference: l.transfer_reference, help: 'Turn off the OTP for transfers in Paystack.' });
-    } catch (e) {
-      // Paystack has never seen it, so it is safe to send now. The reference stays the same.
-      if (e instanceof PaystackError && e.sure && /not found/i.test(e.message)) await sendTransfer(l);
-      else log.error('verify_transfer', e, { reference: l.transfer_reference });
-    }
+  for (const l of waiting) await checkTransfer(l);
+}
+/** Finds out what happened to a transfer that was sent. Also used by the dashboard. */
+export async function checkTransfer(l: Record<string, any>) {
+  try {
+    const { status } = await paystack.verifyTransfer(l.transfer_reference);
+    if (status === 'success') await finishTransfer(l.transfer_reference, true);
+    else if (['failed', 'reversed', 'abandoned', 'rejected', 'blocked'].includes(status)) await finishTransfer(l.transfer_reference, false);
+    else if (status === 'otp') log.alert('transfer_needs_otp', { reference: l.transfer_reference, help: 'Turn off the OTP for transfers in Paystack.' });
+  } catch (e) {
+    // Paystack has never seen it, so it is safe to send now. The reference stays the same.
+    if (e instanceof PaystackError && e.sure && /not found/i.test(e.message)) await sendTransfer(l);
+    else log.error('verify_transfer', e, { reference: l.transfer_reference });
   }
 }
 async function sendTransfer(l: Record<string, any>) {
@@ -119,10 +122,18 @@ const JOBS: [string, number, () => Promise<unknown>][] = [
   ['moveCampaigns', MIN, moveCampaigns], ['sendWithdrawals', MIN, sendWithdrawals], ['announceVotes', MIN, announceVotes], ['checkOpenPayments', 5 * MIN, checkOpenPayments],
   ['sendRefunds', 10 * MIN, sendRefunds], ['payWinners', 15 * MIN, payWinners], ['cleanUp', 60 * MIN, cleanUp], ['reconcile', 24 * 60 * MIN, reconcile],
 ];
+export const JOB_MINUTES = Object.fromEntries(JOBS.map(([name, every]) => [name, every / MIN]));
 export function startJobs() {
   const timers = JOBS.map(([name, every, job]) => {
     let busy = false;
-    const run = async () => { if (busy) return; busy = true; try { await job(); } catch (e) { log.error(`job_${name}`, e); } finally { busy = false; } };
+    const run = async () => {
+      if (busy) return;
+      busy = true;
+      let error: string | null = null;
+      try { await job(); } catch (e) { error = (e as Error).message; log.error(`job_${name}`, e); } finally { busy = false; }
+      await db.rows(`insert into job_runs (name, last_run, last_ok, error) values ($1, now(), case when $2::text is null then now() end, $2)
+        on conflict (name) do update set last_run = now(), last_ok = coalesce(excluded.last_ok, job_runs.last_ok), error = excluded.error`, [name, error]).catch(() => {});
+    };
     setTimeout(run, 3000);
     return setInterval(run, every);
   });
